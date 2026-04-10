@@ -35,7 +35,7 @@ try {
         }
 
         $rows |
-            Select-Object ProcessId, ProcessName, ApplicationName, ApplicationType, MatchCount, MatchedPath, ServiceShortName, ExecutablePath, WindowTitle |
+            Select-Object ProcessId, ProcessName, ApplicationName, ApplicationType, MatchSource, MatchCount, MatchedPath, ServiceShortName, ExecutablePath, WindowTitle |
             Format-Table -AutoSize
 
         return

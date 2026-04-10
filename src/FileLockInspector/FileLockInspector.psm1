@@ -126,42 +126,57 @@ function Get-LockingProcessInfo {
     $item = Get-Item -LiteralPath $LiteralPath -ErrorAction Stop
     $resolvedPath = $item.FullName
     $candidatePaths = @($resolvedPath)
+    $rawRecords = @()
 
     Write-QueryProgressState -ProgressStatePath $ProgressStatePath -Phase "Preparing" -CurrentPath $resolvedPath
 
     if ($item.PSIsContainer) {
         $candidatePaths = @(Get-ChildItem -LiteralPath $resolvedPath -File -Recurse -Force -ErrorAction SilentlyContinue |
             Select-Object -First 2000 -ExpandProperty FullName)
-
-        if ($candidatePaths.Count -eq 0) {
-            Write-QueryProgressState -ProgressStatePath $ProgressStatePath -Phase "Completed" -CurrentPath $resolvedPath
-            return
-        }
     }
 
-    Write-QueryProgressState -ProgressStatePath $ProgressStatePath -Phase "Scanning" -TotalCount $candidatePaths.Count -CurrentPath $resolvedPath
+    if ($candidatePaths.Count -gt 0) {
+        Write-QueryProgressState -ProgressStatePath $ProgressStatePath -Phase "Scanning" -TotalCount $candidatePaths.Count -CurrentPath $resolvedPath
 
-    $rawRecords = for ($index = 0; $index -lt $candidatePaths.Count; $index++) {
-        $candidatePath = $candidatePaths[$index]
+        $rawRecords += @(for ($index = 0; $index -lt $candidatePaths.Count; $index++) {
+            $candidatePath = $candidatePaths[$index]
 
-        try {
-            foreach ($record in [SourceOccupation.FileLockInspector.RestartManagerInterop]::GetLockingProcesses($candidatePath)) {
-                [pscustomobject]@{
-                    MatchPath = $candidatePath
-                    Record    = $record
+            try {
+                foreach ($record in [SourceOccupation.FileLockInspector.RestartManagerInterop]::GetLockingProcesses($candidatePath)) {
+                    [pscustomobject]@{
+                        MatchPath   = $candidatePath
+                        MatchSource = "File"
+                        Record      = $record
+                    }
                 }
             }
+            catch {
+                continue
+            }
+            finally {
+                Write-QueryProgressState `
+                    -ProgressStatePath $ProgressStatePath `
+                    -Phase "Scanning" `
+                    -CompletedCount ($index + 1) `
+                    -TotalCount $candidatePaths.Count `
+                    -CurrentPath $candidatePath
+            }
+        })
+    }
+
+    if ($item.PSIsContainer) {
+        Write-QueryProgressState -ProgressStatePath $ProgressStatePath -Phase "CheckingDirectoryHandles" -CompletedCount $candidatePaths.Count -TotalCount $candidatePaths.Count -CurrentPath $resolvedPath
+
+        try {
+            $rawRecords += @([SourceOccupation.FileLockInspector.RestartManagerInterop]::GetDirectoryHandleProcesses($resolvedPath) | ForEach-Object {
+                [pscustomobject]@{
+                    MatchPath   = $resolvedPath
+                    MatchSource = "DirectoryHandle"
+                    Record      = $_
+                }
+            })
         }
         catch {
-            continue
-        }
-        finally {
-            Write-QueryProgressState `
-                -ProgressStatePath $ProgressStatePath `
-                -Phase "Scanning" `
-                -CompletedCount ($index + 1) `
-                -TotalCount $candidatePaths.Count `
-                -CurrentPath $candidatePath
         }
     }
 
@@ -177,11 +192,13 @@ function Get-LockingProcessInfo {
         }
 
         $matchedPaths = @($group.Group | Select-Object -ExpandProperty MatchPath -Unique)
+        $matchSources = @($group.Group | Select-Object -ExpandProperty MatchSource -Unique)
 
         [pscustomobject]@{
             TargetPath        = $resolvedPath
             MatchedPath       = ($matchedPaths -join "; ")
             MatchCount        = $matchedPaths.Count
+            MatchSource      = ($matchSources -join ", ")
             ProcessId         = $record.ProcessId
             ProcessName       = $snapshot.ProcessName
             ApplicationName   = $displayName
@@ -209,7 +226,7 @@ function Convert-LockingProcessInfoToClipboardText {
     }
 
     return ($InputObject |
-        Select-Object ProcessId, ProcessName, ApplicationName, ApplicationType, MatchCount, MatchedPath, ServiceShortName, ExecutablePath, WindowTitle |
+        Select-Object ProcessId, ProcessName, ApplicationName, ApplicationType, MatchSource, MatchCount, MatchedPath, ServiceShortName, ExecutablePath, WindowTitle |
         Format-Table -AutoSize |
         Out-String).Trim()
 }
@@ -230,6 +247,7 @@ function Convert-LockingProcessInfoToDataTable {
         @{ Name = "ProcessName"; Type = [string] },
         @{ Name = "ProcessId"; Type = [int] },
         @{ Name = "ApplicationType"; Type = [string] },
+        @{ Name = "MatchSource"; Type = [string] },
         @{ Name = "MatchCount"; Type = [int] },
         @{ Name = "ApplicationName"; Type = [string] },
         @{ Name = "MatchedPath"; Type = [string] },
@@ -246,6 +264,7 @@ function Convert-LockingProcessInfoToDataTable {
         $row["ProcessName"] = [string]$item.ProcessName
         $row["ProcessId"] = [int]$item.ProcessId
         $row["ApplicationType"] = [string]$item.ApplicationType
+        $row["MatchSource"] = if ($null -ne $item.PSObject.Properties["MatchSource"]) { [string]$item.MatchSource } else { "" }
         $row["MatchCount"] = [int]$item.MatchCount
         $row["ApplicationName"] = [string]$item.ApplicationName
         $row["MatchedPath"] = [string]$item.MatchedPath
@@ -387,6 +406,7 @@ function Show-FileLockInspectorWindow {
         @{ Name = "ProcessName"; Header = "Process"; Weight = 16 },
         @{ Name = "ProcessId"; Header = "PID"; Weight = 8 },
         @{ Name = "ApplicationType"; Header = "Type"; Weight = 10 },
+        @{ Name = "MatchSource"; Header = "Match source"; Weight = 12 },
         @{ Name = "MatchCount"; Header = "Matches"; Weight = 8 },
         @{ Name = "ApplicationName"; Header = "Application"; Weight = 18 },
         @{ Name = "MatchedPath"; Header = "Matched path"; Weight = 24 },
@@ -578,6 +598,13 @@ function Show-FileLockInspectorWindow {
             return
         }
 
+        if ($progressState.Phase -eq "CheckingDirectoryHandles") {
+            $queryProgressBar.Value = 100
+            $queryProgressLabel.Text = "Checking direct directory handles..."
+            $queryHintLabel.Text = $resolvedPath
+            return
+        }
+
         if ($totalCount -gt 0) {
             $queryProgressLabel.Text = "Scanned $completedCount / $totalCount files ($percentage%)"
         }
@@ -697,6 +724,7 @@ function Show-FileLockInspectorWindow {
                         TargetPath, `
                         MatchedPath, `
                         MatchCount, `
+                        MatchSource, `
                         ProcessId, `
                         ProcessName, `
                         ApplicationName, `
